@@ -1,3 +1,4 @@
+
 const express = require("express");
 const http = require("http");
 const mongoose = require("mongoose");
@@ -8,6 +9,10 @@ require("dotenv").config();
 
 const patientRoutes = require("./routes/patientRoutes");
 const settingsRoutes = require("./routes/settingsRoutes");
+
+const {
+  refreshQueueState,
+} = require("./controllers/patientController");
 
 const app = express();
 
@@ -23,38 +28,7 @@ const io = new Server(server, {
   },
 });
 
-const Patient = require("./models/Patient");
-
-setInterval(async () => {
-
-  try {
-
-    const servingPatient = await Patient.findOne({
-      status: "serving",
-    });
-
-    if (!servingPatient) return;
-
-    if (servingPatient.remainingTime > 0) {
-
-      servingPatient.remainingTime -= 1;
-
-      await servingPatient.save();
-
-      io.emit("queueUpdated");
-
-    }
-
-  } catch (error) {
-
-    console.log(error);
-
-  }
-
-}, 60000);
-
-
-
+// MAKE SOCKET AVAILABLE TO ROUTES
 app.use((req, res, next) => {
   req.io = io;
   next();
@@ -63,29 +37,59 @@ app.use((req, res, next) => {
 app.use("/api/patient", patientRoutes);
 app.use("/api/settings", settingsRoutes);
 
-mongoose
-  .connect(process.env.MONGO_URI)
-  .then(() => {
-    console.log("MongoDB Connected Successfully");
-  })
-  .catch((err) => {
-    console.log(err);
-  });
+app.get("/", (req, res) => {
+  res.send("SyncX Backend Running");
+});
 
+// SOCKET CONNECTION
 io.on("connection", (socket) => {
   console.log("Socket Connected:", socket.id);
 
   socket.on("disconnect", () => {
-    console.log("Socket Disconnected");
+    console.log("Socket Disconnected:", socket.id);
   });
 });
 
-app.get("/", (req, res) => {
-  res.send("Flowzen Backend Running");
-});
-
+// DATABASE AND SERVER STARTUP
 const PORT = process.env.PORT || 5005;
 
-server.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+const startServer = async () => {
+  try {
+    await mongoose.connect(process.env.MONGO_URI);
+
+    console.log("MongoDB Connected Successfully");
+
+    // RESTORE CORRECT REMAINING TIME AFTER RESTART
+    await refreshQueueState();
+
+    // SERVER-AUTHORITATIVE TIMER
+    let refreshing = false;
+
+    setInterval(async () => {
+      if (refreshing) return;
+
+      refreshing = true;
+
+      try {
+        const changed = await refreshQueueState();
+
+        if (changed) {
+          io.emit("queueUpdated");
+        }
+      } catch (error) {
+        console.error("TIMER ERROR:", error);
+      } finally {
+        refreshing = false;
+      }
+    }, 5000);
+
+    server.listen(PORT, () => {
+      console.log(`Server running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error("SERVER STARTUP ERROR:", error);
+    process.exit(1);
+  }
+};
+
+startServer();

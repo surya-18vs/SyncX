@@ -1,10 +1,9 @@
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState } from "react";
 import API from "../api";
 import socket from "../socket";
 
 function Reception_dashboard({ onBack }) {
-
   // NAVIGATION
   const [activeTab, setActiveTab] = useState("dashboard");
 
@@ -18,6 +17,7 @@ function Reception_dashboard({ onBack }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [isSaving, setIsSaving] = useState(false);
+  const [isCallingNext, setIsCallingNext] = useState(false);
 
   // PATIENTS
   const [patients, setPatients] = useState([]);
@@ -29,40 +29,41 @@ function Reception_dashboard({ onBack }) {
 
   // SETTINGS
   const [clinicName, setClinicName] = useState("");
-  const [defaultConsultation, setDefaultConsultation] =
-    useState("");
+  const [defaultConsultation, setDefaultConsultation] = useState("");
 
   // FETCH SETTINGS
   const fetchSettings = async () => {
-
     try {
-
       const res = await API.get("/settings");
 
-      setClinicName(res.data.settings.clinicName || "SyncX Clinic");
+      const settings = res.data.settings;
+
+      setClinicName(settings.clinicName || "SyncX Clinic");
 
       setDefaultConsultation(
-        res.data.settings.averageConsultationTime
+        settings.averageConsultationTime || 15
       );
 
+      // Use backend's persistent served count when available.
+      if (settings.totalServedToday !== undefined) {
+        setServedToday(settings.totalServedToday);
+      }
     } catch (error) {
-
-      setError(error.response?.data?.message || "Unable to load clinic settings.");
-
+      setError(
+        error.response?.data?.message ||
+        "Unable to load clinic settings."
+      );
     }
-
   };
 
   // FETCH PATIENTS
   const fetchPatients = async () => {
-
     try {
-
-      const res = await API.get("/api/patient/all");
+      const res = await API.get("/patient/all");
 
       setError("");
 
-      const allPatients = res.data.patients;
+      const allPatients = res.data.patients || [];
 
       setPatients(allPatients);
 
@@ -71,11 +72,9 @@ function Reception_dashboard({ onBack }) {
         (patient) => patient.status === "serving"
       );
 
-      if (servingPatient) {
-        setCurrentToken(servingPatient.tokenNumber);
-      } else {
-        setCurrentToken("--");
-      }
+      setCurrentToken(
+        servingPatient?.tokenNumber || "--"
+      );
 
       // WAITING PATIENTS
       const waitingPatients = allPatients.filter(
@@ -84,7 +83,6 @@ function Reception_dashboard({ onBack }) {
 
       // AVG CONSULTATION
       if (waitingPatients.length > 0) {
-
         const totalConsultation = waitingPatients.reduce(
           (acc, patient) =>
             acc + Number(patient.consultationTime || 0),
@@ -96,14 +94,10 @@ function Reception_dashboard({ onBack }) {
         );
 
         setAvgConsultation(avg);
-
         setTotalWaitTime(totalConsultation);
-
       } else {
-
         setAvgConsultation(0);
         setTotalWaitTime(0);
-
       }
 
       // SERVED TODAY
@@ -111,58 +105,86 @@ function Reception_dashboard({ onBack }) {
         (patient) => patient.status === "done"
       );
 
-      setServedToday(donePatients.length);
-
+      // This is the current count of completed records in the queue.
+      // The backend Settings.totalServedToday is fetched separately.
+      setServedToday((previousCount) =>
+        donePatients.length > 0
+          ? donePatients.length
+          : previousCount
+      );
     } catch (error) {
-
-      setError(error.response?.data?.message || "Unable to load the queue.");
-
+      setError(
+        error.response?.data?.message ||
+        "Unable to load the queue."
+      );
     }
-
   };
 
+  // INITIAL FETCH + SOCKET LISTENERS
   useEffect(() => {
+    fetchPatients();
+    fetchSettings();
 
-    const initialFetch = window.setTimeout(() => {
+    const handleQueueUpdate = () => {
       fetchPatients();
       fetchSettings();
-    }, 0);
-
-    socket.on("queueUpdated", () => {
-      fetchPatients();
-    });
-
-    socket.on("settingsUpdated", (settings) => {
-      setClinicName(settings.clinicName || "SyncX Clinic");
-      setDefaultConsultation(settings.averageConsultationTime || 15);
-    });
-
-    return () => {
-      socket.off("queueUpdated");
-      socket.off("settingsUpdated");
-      window.clearTimeout(initialFetch);
     };
 
+    const handleSettingsUpdate = (settings) => {
+      setClinicName(settings.clinicName || "SyncX Clinic");
+
+      setDefaultConsultation(
+        settings.averageConsultationTime || 15
+      );
+
+      if (settings.totalServedToday !== undefined) {
+        setServedToday(settings.totalServedToday);
+      }
+    };
+
+    socket.on("queueUpdated", handleQueueUpdate);
+    socket.on("settingsUpdated", handleSettingsUpdate);
+
+    return () => {
+      socket.off("queueUpdated", handleQueueUpdate);
+      socket.off("settingsUpdated", handleSettingsUpdate);
+    };
   }, []);
 
   // ADD PATIENT
   const handleAddPatient = async () => {
-
-    if (!name.trim() || !phone.trim() || !age || !consultationTime) {
+    if (
+      !name.trim() ||
+      !phone.trim() ||
+      !age ||
+      !consultationTime
+    ) {
       setError("Please complete every patient field.");
+      setNotice("");
+      return;
+    }
+
+    if (
+      Number(age) < 0 ||
+      Number(age) > 130 ||
+      Number(consultationTime) < 1
+    ) {
+      setError("Please enter valid age and consultation time.");
+      setNotice("");
       return;
     }
 
     try {
-
       setIsSaving(true);
       setError("");
-      await API.post("/api/patient/add", {
-        name,
-        age,
-        phone,
-        consultationTime,
-        isEmergency,
+      setNotice("");
+
+      await API.post("/patient/add", {
+        name: name.trim(),
+        age: Number(age),
+        phone: phone.trim(),
+        consultationTime: Number(consultationTime),
+        isEmergency: Boolean(isEmergency),
       });
 
       setName("");
@@ -170,232 +192,244 @@ function Reception_dashboard({ onBack }) {
       setPhone("");
       setConsultationTime("");
       setIsEmergency(false);
+
       setNotice("Patient added to the queue.");
-      fetchPatients();
 
+      await fetchPatients();
     } catch (error) {
-
-      setError(error.response?.data?.message || "Could not add the patient.");
+      setError(
+        error.response?.data?.message ||
+        "Could not add the patient."
+      );
     } finally {
       setIsSaving(false);
-
     }
-
   };
 
   // CALL NEXT
   const handleCallNext = async () => {
-
     try {
+      setIsCallingNext(true);
+      setError("");
+      setNotice("");
 
       const res = await API.post("/patient/next");
 
       if (res.data.currentPatient) {
-
         setCurrentToken(
           res.data.currentPatient.tokenNumber
         );
-
+      } else {
+        setCurrentToken("--");
       }
 
-      fetchPatients();
-
+      await fetchPatients();
+      await fetchSettings();
     } catch (error) {
-
-      setError(error.response?.data?.message || "Could not call the next token.");
-
+      setError(
+        error.response?.data?.message ||
+        "Could not call the next token."
+      );
+    } finally {
+      setIsCallingNext(false);
     }
-
   };
 
   // CLEAR COMPLETED
   const handleClearCompleted = async () => {
-
     try {
+      setError("");
+      setNotice("");
 
-      await API.delete(
-        "/patient/clear-completed"
-      );
+      await API.delete("/patient/clear-completed");
 
-      fetchPatients();
+      await fetchPatients();
 
+      setNotice("Completed patients cleared.");
     } catch (error) {
-
-      setError(error.response?.data?.message || "Could not clear completed patients.");
-
+      setError(
+        error.response?.data?.message ||
+        "Could not clear completed patients."
+      );
     }
-
   };
 
   // SAVE SETTINGS
   const handleSaveSettings = async () => {
+    if (
+      !clinicName.trim() ||
+      !defaultConsultation ||
+      Number(defaultConsultation) < 1
+    ) {
+      setError("Please enter valid clinic settings.");
+      setNotice("");
+      return;
+    }
 
     try {
+      setError("");
+      setNotice("");
 
       await API.put("/settings", {
-        clinicName,
-        averageConsultationTime:
-          defaultConsultation,
+        clinicName: clinicName.trim(),
+        averageConsultationTime: Number(defaultConsultation),
       });
 
       setNotice("Settings saved.");
 
+      await fetchSettings();
     } catch (error) {
-
-      setError(error.response?.data?.message || "Could not save settings.");
-
+      setError(
+        error.response?.data?.message ||
+        "Could not save settings."
+      );
     }
-
   };
 
   return (
-
-    <div className='w-full font-mono min-h-screen flex flex-col md:flex-row bg-gradient-to-br from-blue-50 via-yellow-50 to-sky-100'>
+    <div className="w-full font-mono min-h-screen flex flex-col md:flex-row bg-gradient-to-br from-blue-50 via-yellow-50 to-sky-100">
 
       {/* SIDEBAR */}
-      <div className='w-full md:w-[18%] min-h-auto md:min-h-screen pt-8  pb-5 
-      bg-gradient-to-b from-sky-300 to-yellow-200 shadow-xl'>
+      <div className="w-full md:w-[18%] min-h-auto md:min-h-screen pt-8 pb-5 bg-gradient-to-b from-sky-300 to-yellow-200 shadow-xl">
 
-        <h1 className='text-4xl font-stretch text-center md:text-[3rem] font-extrabold text-slate-800'>
+        <h1 className="text-4xl font-stretch text-center md:text-[3rem] font-extrabold text-slate-800">
           {clinicName || "SyncX"}
         </h1>
 
-        <button type="button" onClick={onBack} className="mx-auto mt-4 block rounded-full border border-slate-700 px-4 py-2 text-sm font-bold text-slate-800 hover:bg-white/30">← Change view</button>
+        <button
+          type="button"
+          onClick={onBack}
+          className="mx-auto mt-4 block rounded-full border border-slate-700 px-4 py-2 text-sm font-bold text-slate-800 hover:bg-white/30"
+        >
+          ← Change view
+        </button>
 
-        <div className='flex flex-row md:flex-col gap-5 mt-10 md:mt-20'>
+        <div className="flex flex-row md:flex-col gap-5 mt-10 md:mt-20">
 
           <div
             onClick={() => setActiveTab("dashboard")}
-            className='text-lg border-2 p-2 m-3 md:text-2xl hover:cursor-pointer font-bold 
-            text-slate-700 hover:scale-110 text-center rounded-2xl  hover:text-black transition-all duration-200'>
+            className="text-lg border-2 p-2 m-3 md:text-2xl hover:cursor-pointer font-bold text-slate-700 hover:scale-110 text-center rounded-2xl hover:text-black transition-all duration-200"
+          >
             Dashboard
           </div>
 
           <div
             onClick={() => setActiveTab("patients")}
-            className='text-lg md:text-2xl hover:cursor-pointer font-bold 
-            text-slate-700 hover:scale-110 p-2 m-3 border-2 rounded-2xl text-center hover:text-black transition-all duration-200'>
+            className="text-lg md:text-2xl hover:cursor-pointer font-bold text-slate-700 hover:scale-110 p-2 m-3 border-2 rounded-2xl text-center hover:text-black transition-all duration-200"
+          >
             Patients
           </div>
 
           <div
             onClick={() => setActiveTab("settings")}
-            className='text-lg md:text-2xl hover:cursor-pointer font-bold 
-            text-slate-700 hover:scale-110 p-2 m-3 border-2 rounded-2xl  text-center hover:text-black transition-all duration-200'>
+            className="text-lg md:text-2xl hover:cursor-pointer font-bold text-slate-700 hover:scale-110 p-2 m-3 border-2 rounded-2xl text-center hover:text-black transition-all duration-200"
+          >
             Settings
           </div>
 
         </div>
-
       </div>
 
       {/* MAIN */}
-      <div className='flex-1 pt-8'>
+      <div className="flex-1 pt-8">
 
-        {error && <div className="mx-5 mb-4 rounded-xl bg-red-100 px-4 py-3 font-semibold text-red-800 md:mx-10">{error}</div>}
-        {notice && <div className="mx-5 mb-4 rounded-xl bg-emerald-100 px-4 py-3 font-semibold text-emerald-800 md:mx-10">{notice}</div>}
+        {error && (
+          <div className="mx-5 mb-4 rounded-xl bg-red-100 px-4 py-3 font-semibold text-red-800 md:mx-10">
+            {error}
+          </div>
+        )}
+
+        {notice && (
+          <div className="mx-5 mb-4 rounded-xl bg-emerald-100 px-4 py-3 font-semibold text-emerald-800 md:mx-10">
+            {notice}
+          </div>
+        )}
 
         {/* DASHBOARD */}
         {activeTab === "dashboard" && (
-
           <>
-
             {/* CARDS */}
-            <div className='flex flex-col lg:flex-row gap-5 mx-5 md:mx-10'>
+            <div className="flex flex-col lg:flex-row gap-5 mx-5 md:mx-10">
 
-              <div className='h-30 flex-1 pt-5 px-5 rounded-3xl 
-              bg-white/40 backdrop-blur-lg border border-white/30 shadow-lg'>
-
-                <h1 className='text-slate-600 font-medium'>
+              <div className="h-30 flex-1 pt-5 px-5 rounded-3xl bg-white/40 backdrop-blur-lg border border-white/30 shadow-lg">
+                <h1 className="text-slate-600 font-medium">
                   Avg Consultancy Time
                 </h1>
 
-                <h1 className='font-bold lg:text-3xl p-2 text-slate-800 mt-2'>
+                <h1 className="font-bold lg:text-3xl p-2 text-slate-800 mt-2">
                   {avgConsultation} Mins
                 </h1>
-
               </div>
 
-              <div className='h-30 flex-1 pt-5 px-5 rounded-3xl 
-              bg-white/40 backdrop-blur-lg border border-white/30 shadow-lg'>
-
-                <h1 className='text-slate-600 font-medium'>
+              <div className="h-30 flex-1 pt-5 px-5 rounded-3xl bg-white/40 backdrop-blur-lg border border-white/30 shadow-lg">
+                <h1 className="text-slate-600 font-medium">
                   Est. Total Wait Time
                 </h1>
 
-                <h1 className='font-bold lg:text-3xl p-2 text-slate-800 mt-2'>
+                <h1 className="font-bold lg:text-3xl p-2 text-slate-800 mt-2">
                   {totalWaitTime} Mins
                 </h1>
-
               </div>
 
-              <div className='h-30 flex-1 pt-5 px-5 rounded-3xl 
-              bg-white/40 backdrop-blur-lg border border-white/30 shadow-lg'>
-
-                <h1 className='text-slate-600 font-medium'>
+              <div className="h-30 flex-1 pt-5 px-5 rounded-3xl bg-white/40 backdrop-blur-lg border border-white/30 shadow-lg">
+                <h1 className="text-slate-600 font-medium">
                   Total Served Today
                 </h1>
 
-                <h1 className='font-bold lg:text-3xl text-slate-800 p-2 mt-2'>
+                <h1 className="font-bold lg:text-3xl text-slate-800 p-2 mt-2">
                   {servedToday} Patients
                 </h1>
-
               </div>
 
             </div>
 
             {/* MIDDLE */}
-            <div className='flex flex-col xl:flex-row gap-8 mx-5 md:mx-10 mt-6'>
+            <div className="flex flex-col xl:flex-row gap-8 mx-5 md:mx-10 mt-6">
 
               {/* ADD PATIENT */}
-              <div className='w-full xl:w-[65%] rounded-[2rem] px-5 md:px-10 py-6 
-              bg-white/40 backdrop-blur-lg border border-white/30 shadow-xl'>
+              <div className="w-full xl:w-[65%] rounded-[2rem] px-5 md:px-10 py-6 bg-white/40 backdrop-blur-lg border border-white/30 shadow-xl">
 
-                <h1 className='text-2xl font-extrabold pb-6 text-slate-800'>
+                <h1 className="text-2xl font-extrabold pb-6 text-slate-800">
                   Add Patient
                 </h1>
 
                 <input
                   type="text"
-                  placeholder='Enter patient name'
+                  placeholder="Enter patient name"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className='w-full h-12 pl-4 rounded-2xl outline-none 
-                  bg-white/60 border border-slate-200'
+                  className="w-full h-12 pl-4 rounded-2xl outline-none bg-white/60 border border-slate-200"
                 />
 
                 <input
                   type="text"
-                  placeholder='Enter phone number'
+                  placeholder="Enter phone number"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
-                  className='w-full h-12 pl-4 mt-4 rounded-2xl outline-none 
-                  bg-white/60 border border-slate-200'
+                  className="w-full h-12 pl-4 mt-4 rounded-2xl outline-none bg-white/60 border border-slate-200"
                 />
 
-                <div className='flex flex-col md:flex-row gap-3 mt-5'>
+                <div className="flex flex-col md:flex-row gap-3 mt-5">
 
                   <input
                     type="number"
                     min="0"
                     max="130"
-                    placeholder='Enter age'
+                    placeholder="Enter age"
                     value={age}
                     onChange={(e) => setAge(e.target.value)}
-                    className='w-full md:w-1/2 h-12 pl-4 rounded-2xl outline-none 
-                    bg-white/60 border border-slate-200'
+                    className="w-full md:w-1/2 h-12 pl-4 rounded-2xl outline-none bg-white/60 border border-slate-200"
                   />
 
                   <input
                     type="number"
                     min="1"
-                    placeholder='Consultation time'
+                    placeholder="Consultation time"
                     value={consultationTime}
                     onChange={(e) =>
                       setConsultationTime(e.target.value)
                     }
-                    className='w-full md:w-1/2 h-12 pl-4 rounded-2xl outline-none 
-                    bg-white/60 border border-slate-200'
+                    className="w-full md:w-1/2 h-12 pl-4 rounded-2xl outline-none bg-white/60 border border-slate-200"
                   />
 
                 </div>
@@ -419,29 +453,22 @@ function Reception_dashboard({ onBack }) {
                 <button
                   onClick={handleAddPatient}
                   disabled={isSaving}
-                  className='w-full h-12 rounded-2xl mt-6 font-bold text-slate-800
-                  bg-gradient-to-r from-sky-300 to-yellow-200'>
-
+                  className="w-full h-12 rounded-2xl mt-6 font-bold text-slate-800 bg-gradient-to-r from-sky-300 to-yellow-200 disabled:opacity-50"
+                >
                   {isSaving ? "Adding…" : "Add Patient"}
-
                 </button>
 
               </div>
 
               {/* CURRENT TOKEN */}
-              <div className='w-full xl:w-[29%] rounded-[2rem] px-5 py-6
-              bg-gradient-to-br from-sky-300 to-yellow-200
-              shadow-2xl flex flex-col justify-center'>
+              <div className="w-full xl:w-[29%] rounded-[2rem] px-5 py-6 bg-gradient-to-br from-sky-300 to-yellow-200 shadow-2xl flex flex-col justify-center">
 
-                <h1 className='text-center font-bold text-slate-700 text-xl tracking-wide'>
+                <h1 className="text-center font-bold text-slate-700 text-xl tracking-wide">
                   CURRENT TOKEN
                 </h1>
 
-                <h1 className='text-[5rem] md:text-[7rem] xl:text-[8rem]
-                font-extrabold text-center text-slate-800 leading-none'>
-
+                <h1 className="text-[5rem] md:text-[7rem] xl:text-[8rem] font-extrabold text-center text-slate-800 leading-none">
                   {currentToken}
-
                 </h1>
 
               </div>
@@ -449,171 +476,134 @@ function Reception_dashboard({ onBack }) {
             </div>
 
             {/* QUEUE CONTROL */}
-            <div className='w-[90%] md:w-[93%] rounded-[2rem] mx-5 md:ml-10 mt-8
-            bg-white/40 backdrop-blur-lg border border-white/30 shadow-xl p-6'>
+            <div className="w-[90%] md:w-[93%] rounded-[2rem] mx-5 md:ml-10 mt-8 bg-white/40 backdrop-blur-lg border border-white/30 shadow-xl p-6">
 
-              <h1 className='text-2xl font-extrabold pb-5 text-slate-800'>
+              <h1 className="text-2xl font-extrabold pb-5 text-slate-800">
                 Queue Control Panel
               </h1>
 
               <button
                 onClick={handleCallNext}
-                className='w-full h-14 rounded-2xl font-bold text-lg
-                bg-gradient-to-r from-yellow-200 to-sky-300'>
-
-                Call Next Token
-
+                disabled={isCallingNext}
+                className="w-full h-14 rounded-2xl font-bold text-lg bg-gradient-to-r from-yellow-200 to-sky-300 disabled:opacity-50"
+              >
+                {isCallingNext ? "Calling…" : "Call Next Token"}
               </button>
 
             </div>
-
           </>
-
         )}
 
         {/* PATIENTS TAB */}
         {activeTab === "patients" && (
+          <div className="w-[90%] md:w-[93%] rounded-[2rem] mx-5 md:ml-10 mt-8 bg-white/40 backdrop-blur-lg border border-white/30 shadow-xl p-6">
 
-          <div className='w-[90%] md:w-[93%] rounded-[2rem] mx-5 md:ml-10 mt-8
-          bg-white/40 backdrop-blur-lg border border-white/30 shadow-xl p-6'>
+            <div className="flex items-center justify-between mb-6">
 
-            <div className='flex items-center justify-between mb-6'>
-
-              <h1 className='text-3xl font-extrabold text-slate-800'>
+              <h1 className="text-3xl font-extrabold text-slate-800">
                 Live Queue
               </h1>
 
               <button
                 onClick={handleClearCompleted}
-                className='px-6 py-3 rounded-2xl font-bold
-                bg-red-500 text-white hover:bg-red-600'>
-
+                className="px-6 py-3 rounded-2xl font-bold bg-red-500 text-white hover:bg-red-600"
+              >
                 Clear Completed
-
               </button>
 
             </div>
 
-            <div className='overflow-x-auto'>
+            <div className="overflow-x-auto">
 
-              <table className='w-full'>
+              <table className="w-full">
 
                 <thead>
-
-                  <tr className='text-left border-b border-slate-300'>
-
-                    <th className='py-3'>Token</th>
-                    <th className='py-3'>Name</th>
-                    <th className='py-3'>Status</th>
-                    <th className='py-3'>Time</th>
-                    <th className='py-3'>Priority</th>
-
+                  <tr className="text-left border-b border-slate-300">
+                    <th className="py-3">Token</th>
+                    <th className="py-3">Name</th>
+                    <th className="py-3">Status</th>
+                    <th className="py-3">Time</th>
+                    <th className="py-3">Priority</th>
                   </tr>
-
                 </thead>
 
                 <tbody>
-
                   {patients.length > 0 ? (
-
                     patients.map((patient) => (
-
                       <tr
                         key={patient._id}
-                        className='border-b border-slate-200'
+                        className="border-b border-slate-200"
                       >
 
-                        <td className='py-4 font-bold'>
+                        <td className="py-4 font-bold">
                           {patient.tokenNumber}
                         </td>
 
-                        <td className='py-4'>
+                        <td className="py-4">
                           {patient.name}
                         </td>
 
-                        <td className='py-4'>
-
-                          <span className={`px-4 py-1 rounded-full text-sm font-bold
-                          ${
-                            patient.status === "waiting"
-                              ? "bg-yellow-200 text-yellow-800"
-                              : patient.status === "serving"
-                              ? "bg-green-200 text-green-800"
-                              : "bg-slate-200 text-slate-700"
-                          }`}>
-
+                        <td className="py-4">
+                          <span
+                            className={`px-4 py-1 rounded-full text-sm font-bold ${
+                              patient.status === "waiting"
+                                ? "bg-yellow-200 text-yellow-800"
+                                : patient.status === "serving"
+                                ? "bg-green-200 text-green-800"
+                                : "bg-slate-200 text-slate-700"
+                            }`}
+                          >
                             {patient.status}
-
                           </span>
-
                         </td>
 
-                        <td className='py-4'>
+                        <td className="py-4">
                           {patient.consultationTime} mins
                         </td>
 
-                        <td className='py-4'>
-
+                        <td className="py-4">
                           {patient.isEmergency ? (
-
-                            <span className='bg-red-500 text-white px-4 py-1 rounded-full text-sm font-bold'>
+                            <span className="bg-red-500 text-white px-4 py-1 rounded-full text-sm font-bold">
                               Emergency
                             </span>
-
                           ) : (
-
-                            <span className='text-slate-500'>
+                            <span className="text-slate-500">
                               Normal
                             </span>
-
                           )}
-
                         </td>
 
                       </tr>
-
                     ))
-
                   ) : (
-
                     <tr>
-
                       <td
                         colSpan="5"
-                        className='text-center py-10 text-slate-500'
+                        className="text-center py-10 text-slate-500"
                       >
-
                         No Patients Added
-
                       </td>
-
                     </tr>
-
                   )}
-
                 </tbody>
 
               </table>
 
             </div>
-
           </div>
-
         )}
 
         {/* SETTINGS TAB */}
         {activeTab === "settings" && (
+          <div className="w-[90%] md:w-[93%] rounded-[2rem] mx-5 md:ml-10 mt-8 bg-white/40 backdrop-blur-lg border border-white/30 shadow-xl p-6">
 
-          <div className='w-[90%] md:w-[93%] rounded-[2rem] mx-5 md:ml-10 mt-8
-          bg-white/40 backdrop-blur-lg border border-white/30 shadow-xl p-6'>
-
-            <h1 className='text-3xl font-extrabold text-slate-800 mb-8'>
+            <h1 className="text-3xl font-extrabold text-slate-800 mb-8">
               Clinic Settings
             </h1>
 
-            <div className='mb-6'>
+            <div className="mb-6">
 
-              <label className='block text-slate-700 font-bold mb-2'>
+              <label className="block text-slate-700 font-bold mb-2">
                 Clinic Name
               </label>
 
@@ -623,49 +613,42 @@ function Reception_dashboard({ onBack }) {
                 onChange={(e) =>
                   setClinicName(e.target.value)
                 }
-                className='w-full h-12 pl-4 rounded-2xl outline-none
-                bg-white/60 border border-slate-200'
+                className="w-full h-12 pl-4 rounded-2xl outline-none bg-white/60 border border-slate-200"
               />
 
             </div>
 
-            <div className='mb-6'>
+            <div className="mb-6">
 
-              <label className='block text-slate-700 font-bold mb-2'>
+              <label className="block text-slate-700 font-bold mb-2">
                 Default Consultation Time
               </label>
 
               <input
                 type="number"
+                min="1"
                 value={defaultConsultation}
                 onChange={(e) =>
                   setDefaultConsultation(e.target.value)
                 }
-                className='w-full h-12 pl-4 rounded-2xl outline-none
-                bg-white/60 border border-slate-200'
+                className="w-full h-12 pl-4 rounded-2xl outline-none bg-white/60 border border-slate-200"
               />
 
             </div>
 
             <button
               onClick={handleSaveSettings}
-              className='w-full h-12 rounded-2xl mt-4 font-bold text-slate-800
-              bg-gradient-to-r from-sky-300 to-yellow-200'>
-
+              className="w-full h-12 rounded-2xl mt-4 font-bold text-slate-800 bg-gradient-to-r from-sky-300 to-yellow-200"
+            >
               Save Settings
-
             </button>
 
           </div>
-
         )}
 
       </div>
-
     </div>
-
-  )
-
+  );
 }
 
-export default Reception_dashboard
+export default Reception_dashboard;
