@@ -18,7 +18,7 @@ function Patient_dashboard({ onBack }) {
 
     try {
 
-      const res = await API.get("/patient/all");
+      const res = await API.get("/api/patient/all");
       setError("");
 
       const allPatients = res.data.patients || [];

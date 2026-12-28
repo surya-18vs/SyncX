@@ -58,7 +58,7 @@ function Reception_dashboard({ onBack }) {
 
     try {
 
-      const res = await API.get("/patient/all");
+      const res = await API.get("/api/patient/all");
 
       setError("");
 
@@ -157,7 +157,7 @@ function Reception_dashboard({ onBack }) {
 
       setIsSaving(true);
       setError("");
-      await API.post("/patient/add", {
+      await API.post("/api/patient/add", {
         name,
         age,
         phone,
